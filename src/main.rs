@@ -3,9 +3,11 @@
 mod app;
 mod config;
 mod documents;
+mod harness;
 mod icons;
 mod llm;
 mod markdown;
+mod mirror;
 mod pages;
 mod storage;
 mod theme;
@@ -32,6 +34,11 @@ fn parse_screenshot_arg() -> Option<PathBuf> {
 fn main() -> eframe::Result<()> {
     let screenshot_path = parse_screenshot_arg();
     let screenshot_mode = screenshot_path.is_some();
+    let mirror = if screenshot_mode {
+        None
+    } else {
+        mirror::listener().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("{APP_NAME} — 本地科研助手"))
@@ -39,6 +46,11 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([960.0, 640.0])
         .with_app_id("openlab");
 
+    if mirror.is_some() {
+        viewport = viewport
+            .with_title("OpenLab — 本机网页映射")
+            .with_active(false);
+    }
     if screenshot_mode {
         // Open without stealing focus so checks stay unobtrusive. On Windows
         // keep the window behind other windows; it still repaints because we
@@ -69,6 +81,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_NAME,
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::OpenLabApp::new(cc, path)))),
+        Box::new(move |cc| {
+            let mut app = app::OpenLabApp::new(cc, path);
+            if let Some(socket) = mirror {
+                app.mirror = Some(mirror::Mirror::start(socket, cc.egui_ctx.clone())?);
+                app.focus_composer = true;
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

@@ -387,7 +387,7 @@ pub fn mode_label(id: &str) -> &'static str {
     match id {
         "quick" => "快速",
         "solo" => "单体",
-        "delegate" => "主从",
+        "delegate" => "委派",
         "cluster" => "集群",
         _ => "单体",
     }
@@ -396,9 +396,9 @@ pub fn mode_label(id: &str) -> &'static str {
 pub fn mode_description(id: &str) -> &'static str {
     match id {
         "quick" => "直接回答，不调用工具。适合简单提问。",
-        "solo" => "单个智能体，端到端完成。适合目标明确的任务。",
-        "delegate" => "主智能体规划，子智能体执行。适合多步骤任务。",
-        "cluster" => "多个子智能体并行。为大规模调研与深度研究打造。",
+        "solo" => "带附件、生成 Word 或 /任务 时规划并执行；普通问题直接回答。",
+        "delegate" => "规划后逐节委派独立模型请求，汇总并校验。",
+        "cluster" => "按计划并行撰写，最多同时两节，按原序汇总。",
         _ => "",
     }
 }

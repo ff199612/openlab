@@ -209,13 +209,83 @@ fn word_xml(text: &str) -> Result<String, String> {
     Ok(xml)
 }
 
-fn package(file: &mut File, xml: &str) -> zip::result::ZipResult<()> {
+fn package(file: impl Write + io::Seek, xml: &str) -> zip::result::ZipResult<()> {
     let mut writer = ZipWriter::new(file);
     for (name, content) in [("[Content_Types].xml", TYPES), ("_rels/.rels", RELS), (MAIN, xml)] {
         writer.start_file(name, SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
         writer.write_all(content.as_bytes())?;
     }
     writer.finish()?;
+    Ok(())
+}
+
+// Generate a deterministic package so a crash after publish can be reconciled by digest.
+pub(crate) fn report(text: &str, headings: &[String]) -> Result<Vec<u8>, String> {
+    check_text(text)?;
+    let mut xml = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body>"#);
+    for (i,line) in text.lines().enumerate() {
+        let heading = headings.iter().any(|h| h == line);
+        let (size, font, props, bold) = if i == 0 {
+            (36, "黑体", r#"<w:keepNext/><w:spacing w:after="360"/><w:jc w:val="center"/>"#, "<w:b/>")
+        } else if heading {
+            (30, "黑体", r#"<w:keepNext/><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="0"/>"#, "<w:b/>")
+        } else {
+            (24, "宋体", r#"<w:widowControl/><w:spacing w:after="100" w:line="360" w:lineRule="auto"/><w:ind w:firstLineChars="200"/>"#, "")
+        };
+        let escaped = line.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+        xml.push_str(&format!(r#"<w:p><w:pPr>{props}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="{font}"/>{bold}<w:sz w:val="{size}"/></w:rPr><w:t xml:space="preserve">{escaped}</w:t></w:r></w:p>"#));
+        if xml.len() > XML_LIMIT { return Err("版面过大".into()); }
+    }
+    xml.push_str(r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#);
+    if extract(&xml)? != text { return Err("生成正文与原文不一致".into()); }
+    let mut out = Cursor::new(Vec::new());
+    package(&mut out, &xml).map_err(|e|e.to_string())?;
+    Ok(out.into_inner())
+}
+
+pub(crate) fn verify_report(path: &Path, text: &str, headings: &[String]) -> Result<(), String> {
+    let bytes = bounded(File::open(path).map_err(|e|e.to_string())?, ZIP_LIMIT)?;
+    let mut doc = ZipArchive::new(Cursor::new(bytes)).map_err(|e|e.to_string())?;
+    if doc.len() != 3 { return Err("文档包结构异常".into()); }
+    for (name, expected) in [("[Content_Types].xml", TYPES), ("_rels/.rels", RELS)] {
+        if bounded(doc.by_name(name).map_err(|e|e.to_string())?, 4096)? != expected.as_bytes() { return Err("文档关系异常".into()); }
+    }
+    let raw = bounded(doc.by_name(MAIN).map_err(|e|e.to_string())?, XML_LIMIT)?;
+    let xml = std::str::from_utf8(&raw).map_err(|e|e.to_string())?;
+    if extract(xml)? != text { return Err("回读正文不一致".into()); }
+    let tree = roxmltree::Document::parse(xml).map_err(|e|e.to_string())?;
+    let matches = |node: roxmltree::Node<'_, '_>, tag: &str, attrs: &[(&str, &str)]| {
+        node.descendants().any(|n| n.has_tag_name((WORD_NS, tag)) && attrs.iter().all(|&(k, v)| n.attribute((WORD_NS, k)) == Some(v)))
+    };
+    let section = tree.descendants().find(|n| n.has_tag_name((WORD_NS, "sectPr"))).ok_or("缺少页面设置")?;
+    if !matches(section, "pgSz", &[("w", "11906"), ("h", "16838")])
+        || !matches(section, "pgMar", &[("top", "1440"), ("right", "1440"), ("bottom", "1440"), ("left", "1440")]) {
+        return Err("A4 页面或页边距检查未通过".into());
+    }
+    let mut next = 0;
+    let mut body_seen = false;
+    for (i, p) in tree.descendants().filter(|n| n.has_tag_name((WORD_NS, "p"))).enumerate() {
+        let line = p.descendants().find(|n| n.has_tag_name((WORD_NS, "t"))).and_then(|t| t.text()).unwrap_or("");
+        let heading = matches(p, "outlineLvl", &[("val", "0")]);
+        let (font, size, ok) = if i == 0 {
+            ("黑体", "36", !heading && matches(p, "jc", &[("val", "center")]))
+        } else if heading {
+            if (next > 0 && !body_seen) || headings.get(next).map(String::as_str) != Some(line) {
+                return Err(format!("第 {} 节标题、顺序或前节正文不符", next + 1));
+            }
+            next += 1;
+            body_seen = false;
+            ("黑体", "30", true)
+        } else {
+            body_seen = true;
+            ("宋体", "24", next > 0 && matches(p, "spacing", &[("line", "360"), ("lineRule", "auto")]) && matches(p, "ind", &[("firstLineChars", "200")]))
+        };
+        if !ok || line.trim().is_empty() || !matches(p, "sz", &[("val", size)]) || !matches(p, "rFonts", &[("eastAsia", font)])
+            || ((heading || i == 0) && !(matches(p, "keepNext", &[]) && matches(p, "b", &[]))) {
+            return Err(format!("第 {} 段正文或版式异常", i + 1));
+        }
+    }
+    if next != headings.len() || !body_seen { return Err("缺少章节或末节正文".into()); }
     Ok(())
 }
 
@@ -257,6 +327,24 @@ mod tests {
             assert!(save(&path, "覆盖").is_err());
             assert_eq!(fs::read(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn report_checks_every_paragraph_and_heading_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.docx");
+        let text = "报告\n进展\n第一段正文\n计划\n第二段正文";
+        let headings = ["进展".to_owned(), "计划".to_owned()];
+        let bytes = report(text, &headings).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        verify_report(&path, text, &headings).unwrap();
+        assert!(verify_report(&path, text, &[headings[1].clone(), headings[0].clone()]).is_err());
+        let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        zip.by_name(MAIN).unwrap().read_to_string(&mut xml).unwrap();
+        let bad = xml.replacen("firstLineChars=\"200\"", "firstLineChars=\"0\"", 1);
+        package(File::create(&path).unwrap(), &bad).unwrap();
+        assert!(verify_report(&path, text, &headings).unwrap_err().contains("第 3 段"));
     }
 
     #[test]

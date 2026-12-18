@@ -124,6 +124,7 @@ pub struct OpenLabApp {
     pub(crate) frame_count: u64,
     pub(crate) shot_requested: bool,
     pub(crate) shot_saved: bool,
+    pub(crate) mirror: Option<crate::mirror::Mirror>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) sidebar_dragging: bool,
@@ -196,6 +197,7 @@ impl OpenLabApp {
             frame_count: 0,
             shot_requested: false,
             shot_saved: false,
+            mirror: None,
             sidebar_open,
             sidebar_width,
             sidebar_dragging: false,
@@ -327,11 +329,12 @@ impl OpenLabApp {
             self.toast("这个文件已经在附件里了", false);
             return;
         }
-        self.toast("已读取正文，点击附件可预览。发送时正文会交给所选模型。", false);
+        self.toast(format!("附件已读取。发送时正文交给 {} · {}", self.config.model(), self.config.base_url), false);
         self.attachments.push(Attachment {
             name,
             content,
             size,
+            source: Some(path.to_owned()),
         });
     }
 
@@ -415,6 +418,26 @@ impl OpenLabApp {
                         }
                     }
                     self.store.save_conversations();
+                }
+                BgEvent::TaskUpdate { conv_id, msg_id, token, state, ack, error } => {
+                    if !self.streaming.as_ref().is_some_and(|s| s.conv_id == conv_id && s.msg_id == msg_id && Arc::ptr_eq(&s.cancel, &token)) { continue; }
+                    let Some(msg) = self.store.conversation_mut(&conv_id).and_then(|c| c.messages.iter_mut().find(|m| m.id == msg_id)) else { continue; };
+                    let old = msg.clone();
+                    if let Some(state) = state {
+                        msg.content = state.summary();
+                        msg.task = Some(state);
+                    }
+                    msg.error = error;
+                    let finished = msg.error.is_some() || msg.task.as_ref().is_some_and(|s| s.done());
+                    let saved = self.store.checkpoint().is_ok();
+                    if !saved {
+                        if let Some(m) = self.store.conversation_mut(&conv_id).and_then(|c| c.messages.iter_mut().find(|m| m.id == msg_id)) {
+                            *m = old;
+                            m.error = Some("未能保存检查点，任务暂停。请检查磁盘。".into());
+                        }
+                    }
+                    if finished || !saved { self.streaming = None; }
+                    if let Some(tx) = ack { let _ = tx.send(saved); }
                 }
                 BgEvent::ModelsFetched { result } => {
                     self.pending_fetch_models = false;
@@ -550,7 +573,11 @@ impl OpenLabApp {
 
     fn build_chat_job(&self, conv: &Conversation, assistant_id: &str) -> ChatJob {
         let mut history = Vec::new();
-        for m in &conv.messages {
+        for (index, m) in conv.messages.iter().enumerate() {
+            // Never replay a task's source material into ordinary chat or a different provider.
+            if m.task.is_some() || (m.role == "user" && conv.messages.get(index + 1).is_some_and(|next| next.task.is_some())) {
+                continue;
+            }
             if m.role == "assistant" {
                 if m.content.trim().is_empty() {
                     continue;
@@ -581,20 +608,7 @@ impl OpenLabApp {
             mode_label(&self.config.mode),
             mode_description(&self.config.mode)
         ));
-        if let Some(ws) = &self.config.workspace {
-            system.push_str(&format!("\n用户的工作目录：{}", ws));
-            if let Ok(entries) = std::fs::read_dir(ws) {
-                let names: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .take(40)
-                    .collect();
-                if !names.is_empty() {
-                    system.push_str("\n目录下的条目（仅名称，未读取内容）：");
-                    system.push_str(&names.join("、"));
-                }
-            }
-        }
+        // Selecting a workspace does not authorize directory enumeration or disclosure.
         ChatJob {
             conv_id: conv.id.clone(),
             msg_id: assistant_id.to_string(),
@@ -609,6 +623,56 @@ impl OpenLabApp {
         }
     }
 
+    fn run_task(&mut self, conv_id: &str, msg_id: &str) {
+        if self.streaming.is_some() { return self.toast("请先暂停当前任务", false); }
+        let Some(conv) = self.store.conversation_mut(conv_id) else { return; };
+        let Some(i) = conv.messages.iter().position(|m| m.id == msg_id) else { return; };
+        if i == 0 || conv.messages[i-1].role != "user" { return; }
+        let user = conv.messages[i-1].clone();
+        let Some(state) = conv.messages[i].task.clone() else { return; };
+        if state.done() { return; }
+        conv.messages[i].error = None;
+        if self.store.checkpoint().is_err() { return self.toast("任务无法保存，未发出请求，请检查磁盘", true); }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.streaming = Some(StreamState { conv_id: conv_id.into(), msg_id: msg_id.into(), cancel: cancel.clone() });
+        crate::harness::spawn(self.ctx.clone(), self.tx.clone(), self.config.clone(), conv_id.into(), msg_id.into(), user, state, cancel);
+    }
+
+    fn submit_task(&mut self, prompt: String, conv_id: Option<&str>) {
+        let prior = conv_id.and_then(|id| self.store.conversation(id));
+        let user = Message::user(&prompt, self.attachments.clone());
+        let output = if crate::harness::word_intent(&prompt) {
+            let mut dialog = rfd::FileDialog::new().set_title("选择新文件，已有文件不会被覆盖").add_filter("Word", &["docx"]).set_file_name("OpenLab 报告.docx");
+            if let Some(ws) = &self.config.workspace { dialog = dialog.set_directory(ws); }
+            let Some(path) = dialog.save_file() else { return; };
+            Some(path)
+        } else { None };
+        self.start_task(user, prior.cloned(), output);
+    }
+
+    fn start_task(&mut self, user: Message, prior: Option<Conversation>, output: Option<PathBuf>) {
+        let prompt = user.content.clone();
+        let state = match crate::harness::State::new(&self.config, &user, prior.as_ref(), output) {
+            Ok(s) => s, Err(e) => return self.toast(e, true),
+        };
+        let mut assistant = Message::assistant();
+        assistant.content = state.summary();
+        assistant.task = Some(state);
+        let id = assistant.id.clone();
+        let mut conv = prior.unwrap_or_else(|| Conversation::new(Conversation::clean_title(&prompt), self.config.model()));
+        let cid = conv.id.clone();
+        conv.messages.extend([user, assistant]);
+        conv.updated_at = now_secs();
+        conv.model = self.config.model().into();
+        if let Some(old) = self.store.conversation_mut(&cid) { *old = conv; } else { self.store.insert_conversation(conv); }
+        self.store.touch(&cid);
+        self.page = Page::Chat(cid.clone());
+        self.starter_open = None;
+        self.composer.clear();
+        self.attachments.clear();
+        self.run_task(&cid, &id);
+    }
+
     pub(crate) fn send_message(&mut self, ctx: &egui::Context, conv_id: Option<&str>) {
         let prompt = self.composer.trim().to_string();
         if prompt.is_empty() {
@@ -616,6 +680,10 @@ impl OpenLabApp {
         }
         if self.streaming.is_some() {
             self.toast("正在生成回复，请稍候或点击停止", false);
+            return;
+        }
+        if let Some(result) = crate::harness::memory_command(&self.config, &prompt) {
+            match result { Ok(info) => { self.composer.clear(); self.toast(info, false); }, Err(e) => self.toast(e, true) }
             return;
         }
         if self.config.model().trim().is_empty() || self.config.base_url.trim().is_empty() {
@@ -627,6 +695,9 @@ impl OpenLabApp {
         if bytes + prompt.len() + 16 > self.config.context_tokens().saturating_mul(2).max(65536) {
             self.toast("本次内容超出所选上下文预算，请分段发送或调高上下文档位", true);
             return;
+        }
+        if crate::harness::requested(&self.config.mode, &prompt, !self.attachments.is_empty()) {
+            return self.submit_task(prompt, conv_id);
         }
         let attachments = std::mem::take(&mut self.attachments);
         let conv_id = if let Some(id) = conv_id {
@@ -704,7 +775,9 @@ impl OpenLabApp {
             stream.cancel.store(true, Ordering::Relaxed);
             if let Some(conv) = self.store.conversation_mut(&stream.conv_id) {
                 if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == stream.msg_id) {
-                    if msg.content.trim().is_empty() {
+                    if msg.task.is_some() {
+                        msg.error = Some("任务已暂停，可从检查点继续。".into());
+                    } else if msg.content.trim().is_empty() {
                         msg.error = Some("已停止生成，可重试。".into());
                     } else {
                         msg.content.push_str("\n\n*（已停止生成）*");
@@ -777,6 +850,10 @@ impl OpenLabApp {
 }
 
 impl eframe::App for OpenLabApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(mirror) = &mut self.mirror { mirror.raw(ctx, raw); }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         if self.last_theme != Some(self.config.theme) {
@@ -811,6 +888,7 @@ impl eframe::App for OpenLabApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         self.screenshot_tick(ctx);
+        if let Some(mirror) = &self.mirror { mirror.tick(ctx); }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2085,7 +2163,7 @@ impl OpenLabApp {
             .font(theme::font(14.5))
             .text_color(pal.fg)
             .hint_text(
-                RichText::new("输入问题，或拖入 Word、Markdown、文本文件…")
+                RichText::new("拖入材料，输入“生成 Word 报告”或 /任务 加目标…")
                     .font(theme::font(14.5))
                     .color(pal.placeholder),
             )
@@ -2411,8 +2489,9 @@ impl OpenLabApp {
             self.open_settings(SettingsTab::Models);
         }
         if let Some(id) = retry {
-            let _ = id;
-            self.retry_last(conv_id);
+            if self.store.conversation(conv_id).is_some_and(|c| c.messages.iter().any(|m| m.id == id && m.task.is_some())) {
+                self.run_task(conv_id, &id);
+            } else { self.retry_last(conv_id); }
         }
         // Composer at bottom.
         self.draw_composer(ui, composer_rect, pal, Some(conv_id));
@@ -2823,13 +2902,86 @@ mod interaction_tests {
     }
 
     #[test]
+    fn task_survives_process_restart_and_reconciles_file() {
+        use std::process::Command;
+        let Ok(phase) = std::env::var("OPENLAB_QA_PHASE") else {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, server) = crate::harness::tests::restart_server();
+            let run = |phase: &str| {
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "app::interaction_tests::task_survives_process_restart_and_reconciles_file"])
+                    .env("OPENLAB_QA_PHASE", phase).env("OPENLAB_DATA_DIR", dir.path())
+                    .env("OPENLAB_BASE_URL", &base).env("OPENLAB_MODEL", "fixture")
+                    .env("OPENLAB_API_KEY", "").env("OPENLAB_INTRANET_ONLY", "1").status().unwrap();
+                assert!(result.success(), "{phase}");
+            };
+            run("pause");
+            run("write");
+            assert_eq!(server.join().unwrap().len(), 4); // Service gone before final restart.
+            let path = dir.path().join("result.docx");
+            let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+            let timestamp = modified();
+            run("verify");
+            assert_eq!(timestamp, modified());
+            return;
+        };
+        let ctx = egui::Context::default();
+        let mut app = OpenLabApp::from_parts(ctx.clone(), config::Config::load(), Store::load(), None);
+        let dir = config::data_dir();
+        let output = dir.join("result.docx");
+        if phase == "pause" {
+            assert!(app.store.conversations.is_empty());
+            crate::harness::memory_command(&app.config, "/记住 简短").unwrap().unwrap();
+            let path = dir.join("chosen.txt");
+            crate::documents::save(&path, "首批12个站点已试用，另有3个计划试用。" ).unwrap();
+            app.add_file_attachment(&path);
+            assert_eq!(app.attachments.len(), 1);
+            let user = Message::user("生成 Word。只写两节：进展、下一步。", app.attachments.clone());
+            app.start_task(user, None, Some(output));
+            assert!(app.streaming.is_some());
+            app.stop_streaming();
+            assert!(Store::load().conversations[0].has_attention());
+            return;
+        }
+        assert_eq!(crate::harness::notes(&app.config).unwrap(), ["简短"]);
+        let conv = &app.store.conversations[0];
+        assert!(conv.has_attention());
+        assert!(app.build_chat_job(conv, "new").history.is_empty());
+        let cid = conv.id.clone();
+        let mid = conv.messages[1].id.clone();
+        app.run_task(&cid, &mid);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while app.streaming.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            let event = app.rx.recv_timeout(Duration::from_secs(8)).unwrap();
+            if phase == "write" && output.exists() {
+                // Leave disk at the last acknowledged checkpoint, before verification.
+                assert!(matches!(event, BgEvent::TaskUpdate { state: Some(_), .. }));
+                assert!(Store::load().conversations[0].has_attention());
+                return;
+            }
+            app.tx.send(event).unwrap();
+            app.poll_events(&ctx);
+        }
+        let saved = Store::load();
+        let msg = &saved.conversations[0].messages[1];
+        assert_eq!(msg.error, None);
+        assert_eq!(phase, "verify");
+        assert_eq!(msg.task.as_ref().unwrap().artifact(), Some(output.as_path()));
+        assert!(!saved.conversations[0].has_attention());
+    }
+
+    #[test]
     fn long_messages_stay_in_column() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let pal = theme::palette(ThemeMode::Light);
         for prefix in ["用户", "- ", "> ", "1. ", ""] {
             let text = format!("{prefix}{}末尾", "连续的中文与ABC".repeat(20));
-            let out = ctx.run(Default::default(), |ctx| {
+            // CentralPanel fills its viewport. Use the intended 360 px column plus 8 px margins,
+            // not egui's 10,000 px headless default, which cannot be shrunk with set_width.
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(376., 800.))), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_width(360.);
                     if prefix == "用户" {
@@ -3078,6 +3230,26 @@ fn draw_assistant_message(
             } else if streaming {
                 markdown::show(ui, "", pal, true);
             }
+            if let Some(task) = &msg.task {
+                ui.push_id(&msg.id, |ui| {
+                    if !task.trace.is_empty() {
+                        ui.collapsing("执行记录", |ui| { for entry in &task.trace { ui.label(entry); } });
+                    }
+                    if let Some(path) = task.artifact() {
+                        let err_id = ui.id().with("open_error");
+                        if ui.button(format!("打开 Word 附件 · {}", path.file_name().unwrap_or_default().to_string_lossy())).on_hover_text(path.display().to_string()).clicked() {
+                            ui.data_mut(|d|d.remove::<String>(err_id));
+                            if let Err(e) = task.open() { ui.data_mut(|d|d.insert_temp(err_id, e)); }
+                        }
+                        if let Some(message) = ui.data(|d|d.get_temp::<String>(err_id)) { ui.colored_label(pal.amber, message); }
+                    } else if !streaming && !task.done() {
+                        if ui.button("从检查点继续").clicked() { *retry = Some(msg.id.clone()); }
+                        if let Some(draft) = task.draft() {
+                            if ui.button("查看未验证草稿").clicked() { *document = Some(("未验证草稿".into(), draft)); }
+                        }
+                    }
+                });
+            }
             if let Some(err) = &msg.error {
                 ui.add_space(4.0);
                 Frame::new()
@@ -3099,7 +3271,7 @@ fn draw_assistant_message(
                                 );
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
-                                    if is_last_error {
+                                    if is_last_error && msg.task.is_none() {
                                         if ui::pill_button(ui, pal, "重试", false, 26.0).clicked() {
                                             *retry = Some(msg.id.clone());
                                         }

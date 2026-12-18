@@ -45,6 +45,14 @@ pub enum BgEvent {
         msg_id: String,
         message: String,
     },
+    TaskUpdate {
+        conv_id: String,
+        msg_id: String,
+        state: Option<crate::harness::State>,
+        ack: Option<Sender<bool>>,
+        token: Arc<AtomicBool>,
+        error: Option<String>,
+    },
     ModelsFetched {
         result: Result<Vec<String>, String>,
     },
@@ -57,8 +65,28 @@ pub enum BgEvent {
     },
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn intranet() -> bool {
+    std::env::var("OPENLAB_INTRANET_ONLY").as_deref() == Ok("1")
+}
+
+pub(crate) fn validate_url(raw: &str, local: bool) -> Result<(), String> {
+    let u = url::Url::parse(raw).map_err(|_| "模型地址无效")?;
+    if !matches!(u.scheme(), "https" | "http") || !u.username().is_empty() || u.password().is_some()
+        || u.query().is_some() || u.fragment().is_some() || u.host().is_none() {
+        return Err("请使用不含凭据、查询串或片段的 HTTP(S) 服务地址".into());
+    }
+    if local && !match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        _ => false,
+    } { return Err("内网模式仅允许回环或私有 IP，请使用明确的 IP 地址。".into()); }
+    Ok(())
+}
+
+pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(600))
         .timeout_write(Duration::from_secs(30))
@@ -70,7 +98,7 @@ fn endpoint(base_url: &str, path: &str) -> String {
     format!("{base}{path}")
 }
 
-fn auth_request(req: ureq::Request, api_key: &str) -> ureq::Request {
+pub(crate) fn auth_request(req: ureq::Request, api_key: &str) -> ureq::Request {
     if api_key.trim().is_empty() {
         req
     } else {
@@ -138,7 +166,7 @@ fn friendly_ureq_error(err: ureq::Error, url: &str) -> String {
     }
 }
 
-fn content_to_string(v: &Value) -> String {
+pub(crate) fn content_to_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(items) => {
@@ -230,6 +258,11 @@ pub fn spawn_chat(
 }
 
 fn run_chat(ctx: egui::Context, tx: Sender<BgEvent>, job: ChatJob) {
+    if let Err(message) = validate_url(&job.base_url, intranet()) {
+        let _ = tx.send(BgEvent::ChatError { conv_id: job.conv_id, msg_id: job.msg_id, message });
+        ctx.request_repaint();
+        return;
+    }
     let url = endpoint(&job.base_url, "/chat/completions");
     let payload = build_payload(&job, true);
     let req = agent()
@@ -251,6 +284,11 @@ fn run_chat(ctx: egui::Context, tx: Sender<BgEvent>, job: ChatJob) {
         }
     };
 
+    if (300..400).contains(&resp.status()) {
+        let _ = tx.send(BgEvent::ChatError { conv_id: job.conv_id, msg_id: job.msg_id, message: "拒绝跟随模型服务重定向".into() });
+        ctx.request_repaint();
+        return;
+    }
     let content_type = resp
         .header("content-type")
         .unwrap_or_default()
@@ -336,12 +374,14 @@ fn read_chat(
 }
 
 pub fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+    validate_url(base_url, intranet())?;
     let url = endpoint(base_url, "/models");
     let req = agent()
         .get(&url)
         .set("Accept", "application/json");
     let req = auth_request(req, api_key);
     let resp = match req.call() {
+        Ok(r) if (300..400).contains(&r.status()) => return Err("拒绝跟随服务重定向".into()),
         Ok(r) => r,
         Err(e) => return Err(friendly_ureq_error(e, &url)),
     };
@@ -424,6 +464,7 @@ fn generate_image(
     prompt: &str,
     size: &str,
 ) -> Result<Vec<u8>, String> {
+    validate_url(base_url, intranet())?;
     let url = endpoint(base_url, "/images/generations");
     let payload = json!({
         "model": model,
@@ -438,6 +479,7 @@ fn generate_image(
         .set("Accept", "application/json");
     let req = auth_request(req, api_key);
     let resp = match req.send_json(payload) {
+        Ok(r) if (300..400).contains(&r.status()) => return Err("拒绝跟随服务重定向".into()),
         Ok(r) => r,
         Err(e) => return Err(friendly_ureq_error(e, &url)),
     };
@@ -475,6 +517,7 @@ fn generate_image(
                     .map_err(|e| format!("图片 data URL 解码失败：{e}"));
             }
         }
+        if intranet() { return Err("内网模式禁止下载模型返回的图片链接，请使用 b64_json。".into()); }
         let resp = agent()
             .get(url_val)
             .call()

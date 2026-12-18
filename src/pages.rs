@@ -281,7 +281,7 @@ fn settings_models(app: &mut OpenLabApp, ui: &mut Ui, pal: &Palette) {
                 .on_hover_text(if app.settings_show_key { "隐藏" } else { "显示" })
                 .clicked()
             {
-                app.settings_show_key = !app.settings_show_key;
+                app.settings_show_key = app.mirror.is_none() && !app.settings_show_key;
             }
         });
     });
@@ -1190,7 +1190,7 @@ pub fn draw_hosts(app: &mut OpenLabApp, ui: &mut Ui, rect: Rect, pal: &Palette) 
                                     );
                                 });
                                 ui.label(
-                                    RichText::new("工作目录会作为对话上下文发送给模型；也可以把文件拖入聊天窗口。")
+                                    RichText::new("工作目录仅用于选择另存位置，不会扫描。拖入材料后发送正文。")
                                         .font(theme::font(12.0))
                                         .color(pal.muted_fg),
                                 );
@@ -2006,13 +2006,13 @@ pub fn draw_guides(app: &mut OpenLabApp, ui: &mut Ui, pal: &Palette) {
         ),
         (
             "切换模型与模式",
-            "在输入框的模型菜单里切换模型、推理强度（低到极限）、模式（快速/单体/主从/集群）和上下文档位。",
+            "快速只聊天；单体可用 /任务 执行；委派和集群分别按顺序或并行分节写作。用 /记住 加偏好，/记忆 查看，/忘记 清空。",
             Icon::Sliders,
             "打开模型设置",
         ),
         (
             "使用工作目录与附件",
-            "选择工作目录后，目录名会作为上下文提示；也可以把文本文件拖入窗口随消息发送。",
+            "拖入材料后输入“生成 Word 报告”，选择新的 .docx 路径。工作目录仅用于另存定位。",
             Icon::Folder,
             "选择文件夹",
         ),

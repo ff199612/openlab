@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenLab · Rust 原生窗口</title>
+<style>
+*{box-sizing:border-box}body{margin:0;display:grid;place-items:center;height:100dvh;background:#eef0f3;overflow:hidden;color:#435065;font:14px/1.6 'Microsoft YaHei',sans-serif}
+canvas{display:block;touch-action:none;user-select:none;box-shadow:0 0 0 1px #1a324012}textarea{position:fixed;opacity:0;width:2px;height:2px;resize:none;pointer-events:none;padding:0;border:0;font-size:16px}output{position:fixed;bottom:20px;max-width:95vw;border:1px solid #d9dfe5;border-radius:12px;padding:8px 18px;background:#fff;box-shadow:0 3px 10px #22335512}output:empty{display:none}
+</style></head><body>
+<canvas aria-label="OpenLab 原生窗口" width="0" height="0"></canvas>
+<textarea autofocus aria-label="向 OpenLab 当前焦点输入文字" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<output role="status">正在连接 OpenLab 原生窗口…</output>
+<script>
+'use strict';
+const screenView=document.querySelector('canvas'),ctx=screenView.getContext('2d'),editor=document.querySelector('textarea'),notice=document.querySelector('output');
+const post=(url,data)=>fetch(url,{method:'POST',mode:'same-origin',credentials:'omit',headers:{'Content-Type':'application/json','X-OpenLab':'mirror'},body:JSON.stringify(data),signal:AbortSignal.timeout(5000)});
+function resize(){
+ const c=screenView;if(!c.width)return;
+ const ratio=Math.min(innerWidth/c.width,innerHeight/c.height);
+ c.style.width=c.width*ratio+'px';c.style.height=c.height*ratio+'px';
+}
+addEventListener('resize',resize);
+let serial=0,activeUntil=performance.now()+1500,ready=false,failed=false;
+async function refresh(){
+ let delay=performance.now()<activeUntil?70:330;
+ try{
+  if(document.hidden)return;
+  const r=await post('/frame',serial);
+  if(!r.ok)throw Error();
+  if(r.status===200){
+   const img=await createImageBitmap(await r.blob());
+   if(screenView.width!==img.width||screenView.height!==img.height){screenView.width=img.width;screenView.height=img.height;resize()}
+   ctx.drawImage(img,0,0);img.close();serial=Number(r.headers.get('X-Frame'));document.title='OpenLab · Rust 原生窗口';
+  }
+  if(serial){ready=true;if(!failed)notice.textContent='';}
+  else if(performance.now()>4500)notice.textContent='正在等候画面，请确认本机 OpenLab 映射窗口未最小化，且没有待确认的文件对话框。';
+ }catch{ready=false;serial=0;notice.textContent='连接中断，正在重连本机 OpenLab…';delay=1200;}
+ finally{setTimeout(refresh,document.hidden?750:delay)}
+}
+const queue=[];let sending=false;
+async function flush(){
+ if(sending)return;sending=true;
+ try{while(queue.length){const r=await post('/input',queue.shift());if(!r.ok)throw Error('HTTP '+r.status);}}
+ catch{queue.length=0;failed=true;notice.textContent='有输入未送达，请核对原窗口后重新输入。';}
+ finally{sending=false;}
+}
+function send(event){
+ if(!ready)return;
+ if(failed){failed=false;notice.textContent='';}
+ activeUntil=performance.now()+1800;
+ if(event.kind==='move'&&queue.at(-1)?.kind==='move')queue.pop();
+ if(event.kind==='text'&&new TextEncoder().encode(JSON.stringify(event)).length>65536){failed=true;notice.textContent='单次粘贴内容过长，请分段输入。';return;}
+ queue.push(event);flush();
+}
+const xy=e=>{const r=screenView.getBoundingClientRect();return {x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}};
+const mods=e=>({shift:e.shiftKey,ctrl:e.ctrlKey||e.metaKey});
+let held=null;
+screenView.onpointerdown=e=>{
+ if(!e.isPrimary||held)return;e.preventDefault();if(screenView.hasPointerCapture(e.pointerId)===false){try{screenView.setPointerCapture(e.pointerId)}catch{ /* released before dispatch */ }}
+ editor.style.left=Math.min(innerWidth-5,e.clientX)+'px';editor.style.top=Math.min(innerHeight-30,e.clientY)+'px';editor.focus({preventScroll:true});
+ held={kind:'button',...xy(e),button:e.button,...mods(e)};send({...held,down:true});
+};
+screenView.onpointermove=e=>{if(e.isPrimary)send({kind:'move',...xy(e)})};
+function release(e){if(!held)return;send({...held,...(e?xy(e):{}),down:false});held=null;}
+screenView.onpointerup=e=>{if(e.isPrimary)release(e)};
+screenView.onlostpointercapture=()=>release();screenView.onpointercancel=()=>release();
+screenView.onpointerleave=()=>{if(!held)send({kind:'leave'})};
+addEventListener('blur',()=>{release();send({kind:'leave'})});
+screenView.oncontextmenu=e=>e.preventDefault();
+screenView.addEventListener('wheel',e=>{e.preventDefault();const m=[1,20,innerHeight][e.deltaMode]||1;send({kind:'wheel',...xy(e),dx:e.deltaX*m,dy:e.deltaY*m})},{passive:false});
+let composing=false;
+function commit(){if(!composing&&editor.value){send({kind:'text',text:editor.value});editor.value='';}}
+editor.oncompositionstart=()=>{composing=true};editor.oncompositionend=()=>{composing=false;queueMicrotask(commit)};
+editor.oninput=e=>{if(!e.isComposing)commit()};
+editor.onkeydown=e=>{
+ if(composing||e.isComposing||e.keyCode===229)return;
+ let key=e.key;
+ if((e.ctrlKey||e.metaKey)&&/^[acxyz]$/i.test(key))key=key.toUpperCase();
+ else if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Enter','Backspace','Delete','Escape','Tab','Home','End','PageUp','PageDown'].includes(key))return;
+ e.preventDefault();if(e.repeat&&key==='Enter')return;commit();send({kind:'key',key,...mods(e)});
+};
+refresh();
+</script></body></html>

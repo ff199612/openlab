@@ -1,4 +1,6 @@
-use crate::config::{conversations_file, data_dir, images_dir, images_index_file};
+use crate::config::{conversations_file, images_dir, images_index_file};
+#[cfg(test)]
+use crate::config::data_dir;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -33,11 +35,15 @@ pub struct Attachment {
     pub content: Option<String>,
     #[serde(default)]
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Message {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::harness::State>,
     /// user | assistant
     pub role: String,
     #[serde(default)]
@@ -56,6 +62,7 @@ impl Message {
     pub fn user(content: impl Into<String>, attachments: Vec<Attachment>) -> Self {
         Self {
             id: new_id("msg"),
+            task: None,
             role: "user".into(),
             content: content.into(),
             reasoning: None,
@@ -68,6 +75,7 @@ impl Message {
     pub fn assistant() -> Self {
         Self {
             id: new_id("msg"),
+            task: None,
             role: "assistant".into(),
             content: String::new(),
             reasoning: None,
@@ -123,12 +131,8 @@ impl Conversation {
     }
 
     pub fn has_attention(&self) -> bool {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "assistant")
-            .map(|m| m.error.is_some())
-            .unwrap_or(false)
+        self.messages.iter().any(|m| m.task.as_ref().is_some_and(|s| !s.done())) ||
+            self.messages.iter().rev().find(|m| m.role == "assistant").is_some_and(|m| m.error.is_some())
     }
 
     pub fn last_user_prompt(&self) -> Option<&str> {
@@ -177,6 +181,16 @@ fn load_records<T: serde::de::DeserializeOwned>(file: std::path::PathBuf) -> Vec
         .collect()
 }
 
+pub fn atomic_json(path: &std::path::Path, value: &impl Serialize) -> Result<(), String> {
+    let dir = path.parent().ok_or("本地存储路径无效")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer(tmp.as_file_mut(), value).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 impl Store {
     pub fn load() -> Self {
         let conversations = load_records(conversations_file());
@@ -188,10 +202,11 @@ impl Store {
     }
 
     pub fn save_conversations(&self) {
-        let _ = fs::create_dir_all(data_dir());
-        if let Ok(json) = serde_json::to_string_pretty(&self.conversations) {
-            let _ = fs::write(conversations_file(), json);
-        }
+        let _ = self.checkpoint();
+    }
+
+    pub fn checkpoint(&self) -> Result<(), String> {
+        atomic_json(&conversations_file(), &self.conversations)
     }
 
     pub fn save_images(&self) {
