@@ -1,0 +1,22 @@
+[package]
+name = "openlab"
+version = "0.1.0"
+edition = "2021"
+description = "Open-source local-first research assistant with bring-your-own LLM"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31.1"
+ureq = { version = "2.12.1", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+rfd = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+roxmltree = "0.21"
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
